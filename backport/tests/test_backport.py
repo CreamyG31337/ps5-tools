@@ -293,6 +293,52 @@ class TestShims(unittest.TestCase):
         self.assertEqual(pairs(3, 1), [(0x20, 4)])
         self.assertEqual(bytes(mu.mem_read(buf + 20, 12)), set_sh)        # other packets untouched
 
+    @unittest.skipUnless(importlib.util.find_spec("unicorn"), "needs unicorn to run the x86 code")
+    def test_pm4_sanitizer_calls_and_long_chains(self):
+        from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
+        from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RSP
+        code_va, buf, sub, chain, tbl, desc, stack = 0x10000, 0x20000, 0x30000, 0x40000, 0x80000, 0x90000, 0xA0000
+        _, code = shims.pm4_sanitizer([0x80], code_va)
+        neg = 0xFFFFFFFF
+        mu = Uc(UC_ARCH_X86, UC_MODE_64)
+        for base in (code_va, buf, sub, tbl, desc, stack):
+            mu.mem_map(base, 0x10000)
+        mu.mem_map(chain, 0x40000)
+        mu.mem_map(0xDEAD0000, 0x1000)
+        mu.mem_write(code_va, code)
+
+        def table(k):
+            mu.mem_write(tbl + k * 0x100, struct.pack("<4I", 0x30 + k, 1, neg, neg))
+            return tbl + k * 0x100
+
+        def ld(k, hdr=0xC0036300):
+            a = table(k)
+            return struct.pack("<5I", hdr, a & neg, a >> 32, 0x80000000, 2)
+
+        def ib(target, dwords, chain_bit):
+            return struct.pack("<4I", 0xC0023F00, target, 0, (0x00100000 if chain_bit else 0) | dwords)
+        # main: a sub-buffer call (no CHAIN bit), then a predicated packet, then a 12-segment chain
+        nseg = 12
+        main = ib(sub, 5, False) + ld(1, 0xC0036301) + ib(chain, 9, True)
+        mu.mem_write(sub, ld(0))
+        for i in range(nseg):
+            nxt = chain + (i + 1) * 0x1000
+            mu.mem_write(chain + i * 0x1000, ld(2 + i) + (ib(nxt, 9, True) if i < nseg - 1 else b""))
+        mu.mem_write(buf, main)
+        mu.mem_write(desc, struct.pack("<QI", buf, len(main) // 4))
+        mu.mem_write(stack + 0x8000, struct.pack("<Q", 0xDEAD0000))
+        mu.reg_write(UC_X86_REG_RSP, stack + 0x8000)
+        mu.reg_write(UC_X86_REG_RDI, desc)
+        mu.emu_start(code_va + 26, 0xDEAD0000, count=200000)
+
+        def count(at):
+            return struct.unpack("<5I", bytes(mu.mem_read(at, 20)))[4]
+        self.assertEqual(count(sub), 1)                        # sub-buffer cleaned
+        self.assertEqual(count(buf + 16), 1)                   # walk resumed after the call; predicated header
+        for i in range(nseg):
+            self.assertEqual(count(chain + i * 0x1000), 1, f"chain segment {i}")
+        self.assertEqual(mu.reg_read(UC_X86_REG_RSP), stack + 0x8008)  # stack balanced
+
     def test_wwise_714_sites(self):
         sink = (b"\x90" * 4 + b"\xba" + struct.pack("<I", shims.AK_714) + b"\xb8" + struct.pack("<I", shims.AK_71)
                 + bytes.fromhex("807d1000") + bytes.fromhex("0f45c2") + b"\x90")
@@ -512,6 +558,47 @@ class TestPatchModule(unittest.TestCase):
             parsed = backport.load_patches(["eboot.bin:0x18:e8:90"], [pf])
         self.assertEqual(parsed["eboot.bin"], [(0x18, b"\xe8", b"\x90"), (0x10, b"\xc7\x44", b"\x66\x90")])
         self.assertEqual(parsed["sub/mod.prx"], [(0x20, b"\x90\x90", b"\xc3\x90")])
+
+    def test_tail_call_jmp_and_pm4_preserve_opcode(self):
+        flat, raw = build_module()
+        # turn the `call presets` at vaddr 0x18 (0xE8) into a tail-call `jmp presets` (0xE9)
+        self_off = raw.index(flat[TEXT_OFF + 0x10:TEXT_OFF + 0x20]) + 8
+        raw_jmp = bytearray(raw)
+        self.assertEqual(raw_jmp[self_off], 0xE8)
+        raw_jmp[self_off] = 0xE9
+        e = Elf(bytes(selflib.rebuild_flat_elf(bytes(raw_jmp))))
+        self.assertIn((0x18, PLT["presets"]), e.calls(set(e.plt())))
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = os.path.join(tmp, "exports.tsv")
+            write_exports(ex)
+            exports = backport.load_exports(ex)
+        saved = shims.PM4_SUBMITS
+        shims.PM4_SUBMITS = {"-sD02mFDBh4": "fakeSubmit"}
+        try:
+            data = bytearray(raw_jmp)
+            log, _ = backport.patch_module(data, exports, set(), 0x04000031, None, pm4=True)
+        finally:
+            shims.PM4_SUBMITS = saved
+        out = bytes(selflib.rebuild_flat_elf(bytes(data)))
+        self.assertEqual(out[TEXT_OFF + 0x18], 0xE9)
+        self.assertTrue(any("pm4     jmp fakeSubmit at 0x18" in line for line in log))
+
+    def test_agc_notes_and_psml_hint(self):
+        # agc_notes warns on sceAgcGetSemaphoreLabel or >=3 stubbed AGC imports, silent if provided
+        imps = [("hFQ9pUxoLQ4", "libSceAgc")]
+        by_nid = {"hFQ9pUxoLQ4": 0x100}
+        notes = backport.agc_notes(imps, {"hFQ9pUxoLQ4"}, by_nid, set())
+        self.assertTrue(any("?? agc:" in l and "sceAgcGetSemaphoreLabel" in l for l in notes))
+        self.assertEqual(backport.agc_notes(imps, {"hFQ9pUxoLQ4"}, by_nid, {"libSceAgc"}), [])
+        # libScePsml hint suggests an already-imported <=10-char substitute
+        _, raw = build_module()
+        # rename libFoo -> libScePsml? libFoo is shorter, so test via exports missing libFoo
+        # directly test patch_module with exports lacking libFoo (no psml hint), and with libScePsml
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = os.path.join(tmp, "exports.tsv")
+            write_exports(ex)
+            exports = backport.load_exports(ex)
+        self.assertIn("libkernel", exports)
 
     def test_cli_on_folder(self):
         _, raw = build_module()

@@ -271,6 +271,26 @@ def audio_notes(data, orig, elf_b, e, by_nid, audio71=False):
     return log
 
 
+def agc_notes(imps, missing, by_nid, shipped):
+    """Warn when a module stubs missing libSceAgc/libSceAgcDriver imports to `ret 0` instead of
+    using newer 4.03-compatible fakelibs. Stubbing SDK 11+ AGC functions (e.g.
+    sceAgcGetSemaphoreLabel, which leaves a NULL GPU label pointer) hangs the GPU (`HP3D timed
+    out`) or corrupts rendering."""
+    agc_mods = {"libSceAgc", "libSceAgcDriver"} - shipped
+    if not agc_mods:
+        return []
+    stubbed = sorted({nid for nid, mod in imps
+                      if mod in agc_mods and nid in missing and nid in by_nid
+                      and nid not in shims.RENAMES and nid not in shims.KNOWN})
+    if "hFQ9pUxoLQ4" in stubbed or len(stubbed) >= 3:
+        why = "includes sceAgcGetSemaphoreLabel (ret 0 leaves a NULL GPU label)" if "hFQ9pUxoLQ4" in stubbed \
+            else f"{len(stubbed)} missing AGC/AgcDriver imports stubbed to ret 0"
+        return [f"  ?? agc: {why}; SDK 11+ games commonly hang the GPU (HP3D timed out) or render wrong "
+                "on stock 4.03 AGC. Put 4.03-compatible libSceAgc.sprx + libSceAgcDriver.sprx in fakelib/ "
+                "and rerun with --provided-lib libSceAgc --provided-lib libSceAgcDriver (and --pm4-sanitize)"]
+    return []
+
+
 def playgo_notes(data, orig, elf_b, e, by_nid, playgo_local=False):
     """Report line for a game that checks PlayGo chunk loci, and with `playgo_local` the
     every-chunk-is-local stub (see shims.PLAYGO_GET_LOCUS)."""
@@ -327,9 +347,15 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
             elif mod in exports and nid not in exports[mod]:
                 missing.add(nid)
     unknown = sorted({m for _, m in imps if m not in shipped and m not in exports and m not in absent})
+    present_mods = set(e.modules().values()) | {m for _, m in imps}
     if unknown:
         log.append(f"  ?? modules not in the exports table, not checked: {', '.join(unknown)}")
-    present_mods = set(e.modules().values()) | {m for _, m in imps}
+        if "libScePsml" in unknown:
+            preferred = [m for m in ("libScePad", "libSceRtc", "libSceAjm", "libkernel")
+                         if m in present_mods and m in exports]
+            subs = preferred or sorted(m for m in present_mods if m in exports and len(m) <= len("libScePsml"))
+            sub = subs[0] if subs else "libScePad"
+            log.append(f"  ?? absent: libScePsml is PS5 Pro PSSR; rerun with --absent-lib libScePsml={sub}")
     for mod in sorted(m for m in absent if m not in shipped and m in present_mods):
         rewrite_absent_lib(data, orig, elf_b, e, mod, absent[mod])
         k = sum(1 for n, m in imps if m == mod and n in by_nid)
@@ -378,12 +404,15 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
         thunks, pm4_code = shims.pm4_sanitizer(pm4_plts, pm4_va)
         tail = tail.ljust(pm4_va - cave, shims.PAD) + pm4_code
         for site, tgt in pm4_sites:
-            new = b"\xe8" + struct.pack("<i", thunks[tgt] - (site + 5))
-            if shims.put(data, orig, elf_b, e.v2o(site), new):
-                log.append(f"  pm4     call {shims.PM4_SUBMITS[plt[tgt][:11]]} at {site:#x} -> "
+            off = e.v2o(site)
+            op = elf_b[off:off + 1]
+            kind = "jmp" if op == b"\xe9" else "call"
+            new = op + struct.pack("<i", thunks[tgt] - (site + 5))
+            if shims.put(data, orig, elf_b, off, new):
+                log.append(f"  pm4     {kind} {shims.PM4_SUBMITS[plt[tgt][:11]]} at {site:#x} -> "
                            f"sanitizer {thunks[tgt]:#x}")
             else:
-                log.append(f"  !!      pm4: call at {site:#x} has no unique spot in the SELF, NOT redirected")
+                log.append(f"  !!      pm4: {kind} at {site:#x} has no unique spot in the SELF, NOT redirected")
     for nid in sorted(missing):
         label = f"{nid} {names.get(nid, '(unnamed)')}"
         if nid not in absent_nids and nid in shims.RENAMES and \
@@ -412,6 +441,7 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
             log.append(f"  {'shim' if nid in shims.KNOWN else 'ret 0':7} {label} {where}")
         else:
             log.append(f"  !!      {label}: no unique spot in the SELF, NOT patched")
+    log += agc_notes(imps, missing, by_nid, shipped)
     log += audio_notes(data, orig, elf_b, e, by_nid, audio71)
     log += playgo_notes(data, orig, elf_b, e, by_nid, playgo_local)
     for item in patches or ():

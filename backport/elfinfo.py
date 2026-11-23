@@ -133,15 +133,20 @@ class Elf:
         return stubs
 
     def calls(self, targets):
-        """[(call-site vaddr, target vaddr)] of every `call rel32` to one of `targets`."""
+        """[(site vaddr, target vaddr)] of every `call rel32` (0xE8) or tail-call `jmp rel32`
+        (0xE9) to one of `targets`."""
         t0, tva, tsz = self.text()
         seg = self.d[t0:t0 + tsz]
+        in_stub = {a for t in targets for a in range(t, t + 16)}
         out = []
-        for m in re.finditer(rb"\xe8", seg):
+        for m in re.finditer(rb"[\xe8\xe9]", seg):
             i = m.start()
             if i + 5 > len(seg):
                 break
-            tgt = tva + i + 5 + struct.unpack_from("<i", seg, i + 1)[0]
+            va = tva + i
+            if va in in_stub:
+                continue
+            tgt = va + 5 + struct.unpack_from("<i", seg, i + 1)[0]
             if tgt in targets:
-                out.append((tva + i, tgt))
+                out.append((va, tgt))
         return out

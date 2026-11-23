@@ -309,12 +309,18 @@ def pm4_sanitizer(plts, cave_va):
     gets a thunk that saves the argument registers, runs the sanitizer on the descriptor in
     rdi, restores them and jumps to the PLT stub. Point the game's calls at the thunks.
 
-    The sanitizer walks the buffer's PM4 packets and follows chained 0x3F jumps (the CHAIN
-    bit, up to 8 segments). For every 0x63/0x64/0x9F packet in table form ([3] == 0x80000000)
-    it compacts the table in place, dropping entries whose offset is 0xFFFFFFFF, and lowers
-    the pair count. A table left empty gets count 0 and address 0, a shape games already
-    submit and 4.03 runs. A clean table is not written. The walk stops at a type-0/1 dword
-    or an overrun. Returns ({plt vaddr: thunk vaddr}, code bytes)."""
+    The sanitizer walks the buffer's PM4 packets and follows 0x3F INDIRECT_BUFFER packets:
+    with the CHAIN bit the walk continues in the target segment; without it the target is a
+    sub-buffer the CP calls and returns from, so it is walked recursively and the walk resumes
+    after the packet. At most 64 segments in all. Headers are matched with the predicate and
+    shader-type bits (0 and 1) masked off. For every 0x63/0x64/0x9F packet in table form
+    ([3] == 0x80000000) it compacts the table in place, dropping entries whose offset is
+    0xFFFFFFFF, and lowers the pair count. A table left empty gets count 0 and address 0, a
+    shape games already submit and 4.03 runs. A clean table is not written. A segment's walk
+    stops at a type-0/1 dword or an overrun. Returns ({plt vaddr: thunk vaddr}, code bytes).
+
+    Crimson Desert still hit the 0x2bff fault in ~10% of menu clicks while the walk followed
+    only CHAIN jumps, at most 8 segments, with exact header matches (2026-10-25)."""
     prog = []
     for k, _ in enumerate(plts):
         prog += [("L", f"t{k}"),
@@ -326,8 +332,9 @@ def pm4_sanitizer(plts, cave_va):
         ("L", "san"),
         b"\x48\x8b\x37",                    # mov rsi, [rdi]        ; segment
         b"\x8b\x4f\x08",                    # mov ecx, [rdi+8]      ; dwords
-        b"\x41\xbb\x08\x00\x00\x00",        # mov r11d, 8           ; max segments
+        b"\x41\xbb\x40\x00\x00\x00",        # mov r11d, 64          ; segment budget, all levels
         ("L", "seg"),
+        b"\x41\xff\xcb", ("78", "done"),    # dec r11d ; js
         b"\x48\x85\xf6", ("74", "done"),    # test rsi, rsi ; jz
         b"\x85\xc9", ("74", "done"),        # test ecx, ecx ; jz
         b"\x4c\x8d\x14\x8e",                # lea r10, [rsi+rcx*4]  ; segment end
@@ -344,6 +351,7 @@ def pm4_sanitizer(plts, cave_va):
         b"\x83\xc2\x02",                    # add edx, 2
         b"\x4c\x8d\x04\x96",                # lea r8, [rsi+rdx*4]   ; next packet
         b"\x4d\x39\xd0", ("77", "done"),    # cmp r8, r10 ; ja
+        b"\x83\xe0\xfc",                    # and eax, ~3           ; predicate, shader type
         b"\x3d\x00\x63\x03\xc0", ("74", "reg"),
         b"\x3d\x00\x64\x03\xc0", ("74", "reg"),
         b"\x3d\x00\x9f\x03\xc0", ("74", "reg"),
@@ -371,12 +379,16 @@ def pm4_sanitizer(plts, cave_va):
         b"\x48\xc7\x46\x04\x00\x00\x00\x00",  # mov qword [rsi+4], 0 ; empty table: address 0
         ("EB", "next"),
         ("L", "jmp"),
-        b"\xf7\x46\x0c\x00\x00\x10\x00", ("74", "next"),  # test dword [rsi+12], CHAIN ; jz
         b"\x48\x8b\x46\x04",                # mov rax, [rsi+4]      ; target
         b"\x8b\x4e\x0c",                    # mov ecx, [rsi+12]
         b"\x81\xe1\xff\xff\x0f\x00",        # and ecx, 0xfffff      ; dwords
-        b"\x48\x89\xc6",                    # mov rsi, rax
-        b"\x41\xff\xcb", ("75", "seg"),     # dec r11d ; jnz
+        b"\xf7\x46\x0c\x00\x00\x10\x00", ("74", "call"),  # test dword [rsi+12], CHAIN ; jz
+        b"\x48\x89\xc6", ("EB", "seg"),     # mov rsi, rax ; jmp    ; chain: the rest is there
+        ("L", "call"),
+        b"\x41\x50\x41\x52",                # push r8 ; push r10
+        b"\x48\x89\xc6", ("E8", "seg"),     # mov rsi, rax ; call   ; sub-buffer, then come back
+        b"\x41\x5a\x41\x58",                # pop r10 ; pop r8
+        ("EB", "next"),
         ("L", "done"), b"\xc3",
     ]
     code, labels = _asm(prog, cave_va, {f"plt{k}": va for k, va in enumerate(plts)})
