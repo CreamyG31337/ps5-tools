@@ -584,21 +584,19 @@ class TestPatchModule(unittest.TestCase):
         self.assertTrue(any("pm4     jmp fakeSubmit at 0x18" in line for line in log))
 
     def test_agc_notes_and_psml_hint(self):
-        # agc_notes warns on sceAgcGetSemaphoreLabel or >=3 stubbed AGC imports, silent if provided
+        # agc_notes warns on sceAgcGetSemaphoreLabel or >=2 missing AGC imports (even renamed/shimmed)
         imps = [("hFQ9pUxoLQ4", "libSceAgc")]
         by_nid = {"hFQ9pUxoLQ4": 0x100}
         notes = backport.agc_notes(imps, {"hFQ9pUxoLQ4"}, by_nid, set())
         self.assertTrue(any("?? agc:" in l and "sceAgcGetSemaphoreLabel" in l for l in notes))
         self.assertEqual(backport.agc_notes(imps, {"hFQ9pUxoLQ4"}, by_nid, {"libSceAgc"}), [])
-        # libScePsml hint suggests an already-imported <=10-char substitute
-        _, raw = build_module()
-        # rename libFoo -> libScePsml? libFoo is shorter, so test via exports missing libFoo
-        # directly test patch_module with exports lacking libFoo (no psml hint), and with libScePsml
-        with tempfile.TemporaryDirectory() as tmp:
-            ex = os.path.join(tmp, "exports.tsv")
-            write_exports(ex)
-            exports = backport.load_exports(ex)
-        self.assertIn("libkernel", exports)
+        # single benign missing AGC import (e.g. SDK 5 sceAgcGetGsOversubscription) stays quiet
+        self.assertEqual(backport.agc_notes([("NKIzURsgV7I", "libSceAgc")], {"NKIzURsgV7I"},
+                                            {"NKIzURsgV7I": 0x100}, set()), [])
+        # >=2 missing AGC imports including RENAMES/KNOWN (RE Engine SDK 8 case) warns
+        re_imps = [("-KRzWekV120", "libSceAgc"), ("fPSCdQxgpSw", "libSceAgc")]
+        re_plt = {"-KRzWekV120": 0x100, "fPSCdQxgpSw": 0x110}
+        self.assertTrue(any("?? agc:" in l for l in backport.agc_notes(re_imps, set(re_plt), re_plt, set())))
 
     def test_cli_on_folder(self):
         _, raw = build_module()

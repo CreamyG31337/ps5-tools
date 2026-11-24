@@ -272,22 +272,22 @@ def audio_notes(data, orig, elf_b, e, by_nid, audio71=False):
 
 
 def agc_notes(imps, missing, by_nid, shipped):
-    """Warn when a module stubs missing libSceAgc/libSceAgcDriver imports to `ret 0` instead of
-    using newer 4.03-compatible fakelibs. Stubbing SDK 11+ AGC functions (e.g.
-    sceAgcGetSemaphoreLabel, which leaves a NULL GPU label pointer) hangs the GPU (`HP3D timed
-    out`) or corrupts rendering."""
+    """Warn when a module relies on stock 4.03 libSceAgc/libSceAgcDriver despite missing
+    SDK 7+ AGC imports (whether stubbed, renamed, or shimmed). Stock 4.03 AGC commonly hangs
+    the GPU (`HP3D timed out` on Ys X SDK 11, or `sceKernelWaitEqueue` waiting on a GPU label
+    forever on Kunitsu-Gami RE Engine SDK 8) or breaks rendering."""
     agc_mods = {"libSceAgc", "libSceAgcDriver"} - shipped
     if not agc_mods:
         return []
-    stubbed = sorted({nid for nid, mod in imps
-                      if mod in agc_mods and nid in missing and nid in by_nid
-                      and nid not in shims.RENAMES and nid not in shims.KNOWN})
-    if "hFQ9pUxoLQ4" in stubbed or len(stubbed) >= 3:
-        why = "includes sceAgcGetSemaphoreLabel (ret 0 leaves a NULL GPU label)" if "hFQ9pUxoLQ4" in stubbed \
-            else f"{len(stubbed)} missing AGC/AgcDriver imports stubbed to ret 0"
-        return [f"  ?? agc: {why}; SDK 11+ games commonly hang the GPU (HP3D timed out) or render wrong "
-                "on stock 4.03 AGC. Put 4.03-compatible libSceAgc.sprx + libSceAgcDriver.sprx in fakelib/ "
-                "and rerun with --provided-lib libSceAgc --provided-lib libSceAgcDriver (and --pm4-sanitize)"]
+    agc_miss = sorted({nid for nid, mod in imps
+                       if mod in agc_mods and nid in missing and nid in by_nid})
+    if "hFQ9pUxoLQ4" in agc_miss or len(agc_miss) >= 2:
+        why = "includes sceAgcGetSemaphoreLabel (ret 0 leaves a NULL GPU label)" if "hFQ9pUxoLQ4" in agc_miss \
+            else f"{len(agc_miss)} missing AGC/AgcDriver imports"
+        return [f"  ?? agc: {why}; SDK 7+ games commonly hang the GPU (HP3D timed out or black screen "
+                "waiting on a GPU label) or render wrong on stock 4.03 AGC. Put 4.03-compatible "
+                "libSceAgc.sprx + libSceAgcDriver.sprx in fakelib/ and rerun with --provided-lib "
+                "libSceAgc --provided-lib libSceAgcDriver (and --pm4-sanitize)"]
     return []
 
 
