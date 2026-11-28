@@ -571,6 +571,75 @@ class TestPatchModule(unittest.TestCase):
         self.assertTrue(any(line.lstrip().startswith("renamed zzzzzzzzzzz") and
                             line.rstrip().endswith("M-VFI2DJWQA") for line in log))
 
+    def _exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = os.path.join(tmp, "exports.tsv")
+            write_exports(ex)
+            return backport.load_exports(ex)
+
+    def test_ps4_sdk_lowered_with_ps5_sdk(self):
+        # the PS4 SDK (magic+0x8) goes to the FW 4 pair value beside the PS5 SDK; 0 leaves it
+        _, raw = build_module()
+        exports = self._exports()
+        data = bytearray(raw)
+        log, _ = backport.patch_module(data, exports, set(), 0x04000031, None)
+        blk = selflib.find_param_blocks(bytes(data))[0]
+        self.assertEqual(struct.unpack_from("<II", data, blk.offset + 0x8), (0x09040001, 0x04000031))
+        self.assertTrue(any("param PS4 SDK 0x12090001 -> 0x09040001" in l for l in log))
+        kept = bytearray(raw)
+        backport.patch_module(kept, exports, set(), 0x04000031, None, ps4_sdk=0)
+        self.assertEqual(struct.unpack_from("<I", kept, blk.offset + 0x8)[0], 0x12090001)
+
+    def test_force_ret0(self):
+        # an import the target exports is still stubbed when listed in FORCE_RET0,
+        # but not when its library is provided
+        _, raw = build_module()
+        exports = self._exports()
+        saved = shims.FORCE_RET0
+        shims.FORCE_RET0 = {"-sD02mFDBh4": ("libSceUserService", "sceUserServiceGetGamePresets")}
+        try:
+            data = bytearray(raw)
+            log, missing = backport.patch_module(data, exports, set(), 0x04000031, None)
+            kept = bytearray(raw)
+            kept_log, _ = backport.patch_module(kept, exports, {"libSceUserService"}, 0x04000031, None)
+        finally:
+            shims.FORCE_RET0 = saved
+        self.assertNotIn("-sD02mFDBh4", missing)
+        t = TEXT_OFF + PLT["presets"]
+        self.assertEqual(bytes(selflib.rebuild_flat_elf(bytes(data)))[t:t + 16], shims.RET0.ljust(16, shims.PAD))
+        self.assertTrue(any(l.lstrip().startswith("forced  -sD02mFDBh4") for l in log))
+        self.assertEqual(bytes(selflib.rebuild_flat_elf(bytes(kept)))[t:t + 2], b"\xff\x25")
+        self.assertFalse(any("forced" in l for l in kept_log))
+
+    def test_force_rename(self):
+        # an exported import listed in FORCE_RENAMES is renamed anyway, unless provided
+        _, raw = build_module()
+        exports = self._exports()
+        saved = shims.FORCE_RENAMES
+        shims.FORCE_RENAMES = {"-sD02mFDBh4": ("libSceUserService", "M-VFI2DJWQA")}
+        try:
+            data = bytearray(raw)
+            log, _ = backport.patch_module(data, exports, set(), 0x04000031, None)
+            kept = bytearray(raw)
+            backport.patch_module(kept, exports, {"libSceUserService"}, 0x04000031, None)
+        finally:
+            shims.FORCE_RENAMES = saved
+        self.assertIn(("M-VFI2DJWQA", "libSceUserService"), Elf(bytes(selflib.rebuild_flat_elf(bytes(data)))).imports())
+        self.assertTrue(any("forced  -sD02mFDBh4 renamed" in l for l in log))
+        self.assertNotIn(("M-VFI2DJWQA", "libSceUserService"), Elf(bytes(selflib.rebuild_flat_elf(bytes(kept)))).imports())
+
+    def test_ampr_notes(self):
+        # APR users are flagged on stock libSceAmpr (the names exist on 4.03, the reads fail),
+        # and not once an emulator is provided; modules without APR imports are left alone
+        imps = [("mQ16-QdKv7k", "libSceAmpr"), ("eE4Szl8sil8", "libkernel"), ("bzQExy189ZI", "libc")]
+        notes = backport.ampr_notes(imps, set())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("?? ampr:", notes[0])
+        self.assertIn("2 imports", notes[0])
+        self.assertIn("--provided-lib libSceAmpr", notes[0])
+        self.assertEqual(backport.ampr_notes(imps, {"libSceAmpr"}), [])
+        self.assertEqual(backport.ampr_notes([("bzQExy189ZI", "libc")], set()), [])
+
     def test_playgo_local(self):
         # pretend the exported presets import is scePlayGoGetLocus: flagged without the option,
         # its PLT stub replaced with it

@@ -34,6 +34,8 @@ error:Privilege reg ... 0x2bff"): see shims.PM4_SUBMITS. The report also flags a
 can't play (`?? audio:` lines); --audio-71 fixes the Wwise 7.1.4 case. A `?? playgo:` line means
 the game checks where PlayGo says its data is; if the installed .pkg then reports itself broken,
 --playgo-local makes every chunk count as installed.
+A `?? ampr:` line means the game reads through APR, which fails on stock 4.03 libSceAmpr
+(0xa002c502): ship an AMPR emulator libSceAmpr.sprx in fakelib/ with --provided-lib libSceAmpr.
 
 The overlay is what a backport loader (e.g. ShadowMountPlus's backports folder) lays over the
 installed game. Input files must be fake-signed SELFs (fpkg/dump), not retail-encrypted ones.
@@ -57,6 +59,8 @@ from elfinfo import Elf  # noqa: E402
 EXEC = re.compile(r"(^|/)eboot\.bin$|\.s?prx$", re.I)
 SKIP = re.compile(r"^sce_sys/", re.I)
 PPT = os.path.join(HERE, "pkgtool", "ppt.ps1")
+# PS4 SDK version written next to the PS5 one (0x04000031) in proc/module params.
+PS4_SDK_FOR_400 = 0x09040001
 
 
 class PatchError(ValueError):
@@ -291,6 +295,21 @@ def agc_notes(imps, missing, by_nid, shipped):
     return []
 
 
+def ampr_notes(imps, shipped):
+    """Warn when a module reads files through APR (shims.APR_IMPORTS) on stock libSceAmpr. 4.03
+    exports every name, so nothing is missing, but the reads fail at runtime with 0xa002c502
+    (APR_FATAL_ERROR_ASYNC) a few seconds after launch."""
+    if "libSceAmpr" in shipped:
+        return []
+    used = sorted({shims.APR_IMPORTS[nid] for nid, _ in imps if nid in shims.APR_IMPORTS})
+    if not used:
+        return []
+    return [f"  ?? ampr: reads files through APR ({len(used)} imports, e.g. {used[0]}). If the game quits a few "
+            "seconds in with 0xa002c502 (APR_FATAL_ERROR_ASYNC) on stock libSceAmpr: a folder or image game can "
+            "ship an AMPR emulator libSceAmpr.sprx in fakelib/ with --provided-lib libSceAmpr (ShadowMountPlus "
+            "deletes it for an installed .pkg); see shims.FORCE_RET0 for what a .pkg install needs"]
+
+
 def playgo_notes(data, orig, elf_b, e, by_nid, playgo_local=False):
     """Report line for a game that checks PlayGo chunk loci, and with `playgo_local` the
     every-chunk-is-local stubs (see shims.PLAYGO_GET_LOCUS and the TODO/PROGRESS stubs)."""
@@ -326,7 +345,7 @@ def playgo_notes(data, orig, elf_b, e, by_nid, playgo_local=False):
 
 
 def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(), pm4=False, audio71=False,
-                 playgo_local=False):
+                 playgo_local=False, ps4_sdk=PS4_SDK_FOR_400):
     """Patch one fake-signed SELF in place. Returns (log lines, missing NIDs)."""
     absent = parse_absent(absent)
     orig = bytes(data)
@@ -337,6 +356,13 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
         if blk.sdk_version and blk.sdk_version > sdk:
             struct.pack_into("<I", data, blk.offset + 0xC, sdk)
             log.append(f"  {blk.block_type} param SDK {blk.sdk_version:#010x} -> {sdk:#010x}")
+        # The PS4 SDK version sits just before it (magic+0x8). Released backports lower the
+        # pair together (0x04000031 / 0x09040001 for FW 4); leaving a 10.59 PS4 SDK beside a
+        # 4.00 PS5 SDK is a combination no real 4.00 binary has.
+        old4 = struct.unpack_from("<I", orig, blk.offset + 0x8)[0]
+        if ps4_sdk and 1 <= (old4 >> 24) <= 0x1F and old4 > ps4_sdk:
+            struct.pack_into("<I", data, blk.offset + 0x8, ps4_sdk)
+            log.append(f"  {blk.block_type} param PS4 SDK {old4:#010x} -> {ps4_sdk:#010x}")
 
     plt = e.plt()
     by_nid = {}
@@ -467,7 +493,23 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
             log.append(f"  {'shim' if nid in shims.KNOWN else 'ret 0':7} {label} {where}")
         else:
             log.append(f"  !!      {label}: no unique spot in the SELF, NOT patched")
+    for nid, (lib, new_nid) in sorted(shims.FORCE_RENAMES.items()):
+        if nid in missing or lib in shipped or not any(n == nid for n, _ in imps):
+            continue
+        if shims.rename_import(data, nid, new_nid) == 1:
+            log.append(f"  forced  {nid} renamed -> {new_nid}")
+        else:
+            log.append(f"  !!      {nid}: forced rename to {new_nid} not applied")
+    for nid, (lib, name) in sorted(shims.FORCE_RET0.items()):
+        if nid in missing or nid not in by_nid or lib in shipped:
+            continue
+        va = by_nid[nid]
+        if shims.put(data, orig, elf_b, e.v2o(va), shims.RET0.ljust(16, shims.PAD)):
+            log.append(f"  forced  {nid} {name} (PLT {va:#x}, {ncalls.get(nid, 0)} direct calls): ret 0")
+        else:
+            log.append(f"  !!      {nid} {name}: no unique spot in the SELF, NOT patched")
     log += agc_notes(imps, missing, by_nid, shipped)
+    log += ampr_notes(imps, shipped)
     log += audio_notes(data, orig, elf_b, e, by_nid, audio71)
     log += playgo_notes(data, orig, elf_b, e, by_nid, playgo_local)
     for item in patches or ():
@@ -529,6 +571,8 @@ def main():
                          "placeholders older GPU firmware writes to register 0x2bff (see shims.PM4_SUBMITS)")
     ap.add_argument("--audio-71", action="store_true",
                     help="make Wwise's PS5 sink mix 7.1 instead of 7.1.4, which 4.03 can't open (see shims.WWISE_714)")
+    ap.add_argument("--ps4-sdk", type=lambda s: int(s, 0), default=PS4_SDK_FOR_400,
+                    help="PS4 SDK version to set beside --sdk (default 0x09040001; 0 leaves it)")
     ap.add_argument("--playgo-local", action="store_true",
                     help="report every PlayGo chunk as installed, for a .pkg install that says it's broken "
                          "(see shims.PLAYGO_GET_LOCUS)")
@@ -564,7 +608,8 @@ def main():
         try:
             log, missing = patch_module(data, exports, shipped, a.sdk, a.nids,
                                         absent=absent, patches=patches.get(i, ()), pm4=a.pm4_sanitize,
-                                        audio71=a.audio_71, playgo_local=a.playgo_local)
+                                        audio71=a.audio_71, playgo_local=a.playgo_local,
+                                        ps4_sdk=a.ps4_sdk)
         except PatchError as ex:
             sys.exit(f"{i}: {ex}")
         except Exception as ex:  # e.g. retail-encrypted

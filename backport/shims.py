@@ -40,8 +40,10 @@ RENAMES = {
     "4h6F1LLbTiw": "mL8NDH86iQI",
     # sceAmprAmmCommandBufferUnmapToPrt / AllocatePaForPrt (GTA VI SDK 7.00): 4.03's libSceAmpr
     # has the older names for the same operations. A `return 0` on UnmapToPrt left the AMM
-    # command buffer mapped; the reference FW4xx backport renames both and the game runs.
-    # AllocatePaForPrt(dcb, ...) == CommandBufferMap(dcb, ...); UnmapToPrt == Unmap.
+    # command buffer mapped. AllocatePaForPrt(dcb, ...) == CommandBufferMap(dcb, ...);
+    # UnmapToPrt == Unmap. The renames only get the game past loading against stock 4.03
+    # libSceAmpr. Its APR reads still fail (see APR_IMPORTS). With an AMPR emulator in fakelib/
+    # and --provided-lib libSceAmpr they are not applied, because the emulator exports both names.
     "3A2X6OCHtnA": "M-VFI2DJWQA",      # sceAmprAmmCommandBufferUnmapToPrt  -> ...Unmap
     "d3lKWPM6odc": "JEVYGhDc97M",       # ...AllocatePaForPrt                -> ...Map
 }
@@ -449,3 +451,37 @@ PLAYGO_TODO_LIST = "Nn7zKwnA5q0"    # scePlayGoGetToDoList
 PLAYGO_TODO_EMPTY = bytes.fromhex("c70200000000c70100000000" "31c0c3")  # [rdx]=0; [rcx]=0; ret 0
 PLAYGO_PROGRESS = "-RJWNMK3fC8"      # scePlayGoGetProgress
 PLAYGO_DONE = bytes.fromhex("c70601000000" "c7460801000000" "31c0c3")   # [rsi]=1; [rsi+8]=1; ret 0
+
+# APR, the async file-read path of AMPR (sceAmprApr* in libSceAmpr, sceKernelApr* in libkernel).
+# 4.03 exports these names, so nothing is reported missing, but an SDK 7 game's reads through the
+# stock 4.03 path fail a few seconds after launch with 0xa002c502 (APR_FATAL_ERROR_ASYNC), as
+# GTA VI SDK 7.00 does. What works is an AMPR emulator built as libSceAmpr.sprx (Drakmor's
+# ampr_emu, which implements the reads itself and hooks the libkernel calls) in fakelib/, plus
+# --provided-lib libSceAmpr. backport.ampr_notes flags modules that use APR without that.
+APR_IMPORTS = {
+    "a8uLzYY--tM": "sceAmprAprCommandBufferConstructor",
+    "Qs1xtplKo0U": "sceAmprAprCommandBufferDestructor",
+    "mQ16-QdKv7k": "sceAmprAprCommandBufferReadFile",
+    "ApkYaHb8Sek": "sceKernelAprGetFileStat",
+    "w5fcCG+t31g": "sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizes",
+    "C+Khtbbx2g8": "sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach",
+    "eE4Szl8sil8": "sceKernelAprSubmitCommandBuffer",
+    "qvMUCyyaCSI": "sceKernelAprSubmitCommandBufferAndGetId",
+    "ASoW5WE-UPo": "sceKernelAprSubmitCommandBufferAndGetResult",
+    "rqwFKI4PAiM": "sceKernelAprWaitCommandBuffer",
+}
+
+# Imports the target exports but that must not run on it: their PLT stubs become `return 0`
+# like a missing import's, unless their library is provided (--provided-lib). GTA VI SDK 7.00
+# tail-calls sceAmprAmmCommandBufferMapAsPrt from one wrapper; the reference FW4xx backport
+# makes that wrapper return 0, and with it the game's APR reads stop failing with 0xa002c502.
+FORCE_RET0 = {
+    "ZJCgt+aPHAU": ("libSceAmpr", "sceAmprAmmCommandBufferMapAsPrt"),
+}
+
+# Imports the target exports that are still renamed to an older function (same arguments),
+# unless their library is provided. 4.03's AllocatePaForPrt exists, but the reference FW4xx
+# GTA VI backport points the game's import at CommandBufferMap instead (see RENAMES).
+FORCE_RENAMES = {
+    "d3lKWPM6odc": ("libSceAmpr", "JEVYGhDc97M"),   # ...AllocatePaForPrt -> ...Map
+}
