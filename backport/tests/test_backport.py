@@ -400,6 +400,27 @@ class TestPatchModule(unittest.TestCase):
         self.assertEqual([b.sdk_version for b in selflib.find_param_blocks(bytes(data))], [0x04000031])
         self.assertTrue(any("unused" in line and "yyyyyyyyyyy" in line for line in log))
 
+    def test_struct_size_already_new(self):
+        # the call site already passes the size the target firmware wants (GTA VI SDK 7.00
+        # stores 0x28 at its sceUserServiceGetGamePresets call): reported as "already",
+        # not as an alarm, and nothing is patched
+        flat, raw = build_module()
+        # the size store is `mov dword [rsp+8], 0x30`; rewrite its imm32 to the target's 0x28
+        store = bytes.fromhex("c7442408") + struct.pack("<I", 0x30)
+        at = raw.find(store)
+        self.assertGreater(at, 0)
+        at += 4
+        data = bytearray(raw[:at] + struct.pack("<I", 0x28) + raw[at + 4:])
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = os.path.join(tmp, "exports.tsv")
+            write_exports(ex)
+            log, missing = backport.patch_module(data, backport.load_exports(ex), set(), 0x04000031, None)
+        self.assertEqual(missing, {"zzzzzzzzzzz", "Hc4CaR6JBL0", "yyyyyyyyyyy"})
+        self.assertTrue(any(line.lstrip().startswith("struct  -sD02mFDBh4") and "already 0x28" in line
+                            for line in log))
+        self.assertFalse(any("??" in line and "-sD02mFDBh4" in line for line in log))
+        self.assertEqual(bytes(data[at:at + 4]), struct.pack("<I", 0x28))  # untouched
+
     def test_arg_fixup(self):
         # an exported import listed in ARG_FIXUPS gets the prefix in its PLT stub
         flat, raw = build_module()

@@ -332,7 +332,13 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
             off = e.v2o(site)
             at = shims.find_size_store(elf_b[off - 64:off], old)
             if at is None:
-                log.append(f"  ?? {nid} call at {site:#x}: struct size {old:#x} not found, not patched")
+                # Some engines already pass the size the target firmware wants (seen on GTA VI
+                # SDK 7.00: `mov qword [rsi], 0x28` at the sceUserServiceGetGamePresets call).
+                # Recognize it instead of alarming: nothing to patch.
+                if shims.find_size_store(elf_b[off - 64:off], new) is not None:
+                    log.append(f"  struct  {nid} call at {site:#x}: already {new:#x}")
+                else:
+                    log.append(f"  ?? {nid} call at {site:#x}: struct size {old:#x} not found, not patched")
             elif shims.put(data, orig, elf_b, off - 64 + at, struct.pack("<I", new)):
                 log.append(f"  struct  {nid} call at {site:#x}: size {old:#x} -> {new:#x}")
 
