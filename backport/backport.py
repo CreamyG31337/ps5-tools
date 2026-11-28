@@ -293,16 +293,36 @@ def agc_notes(imps, missing, by_nid, shipped):
 
 def playgo_notes(data, orig, elf_b, e, by_nid, playgo_local=False):
     """Report line for a game that checks PlayGo chunk loci, and with `playgo_local` the
-    every-chunk-is-local stub (see shims.PLAYGO_GET_LOCUS)."""
+    every-chunk-is-local stubs (see shims.PLAYGO_GET_LOCUS and the TODO/PROGRESS stubs)."""
+    out = []
     va = by_nid.get(shims.PLAYGO_GET_LOCUS)
-    if va is None:
-        return []
-    if not playgo_local:
-        return [f"  ?? playgo: asks scePlayGoGetLocus (PLT {va:#x}) where its data is. Installed as a .pkg, 4.03 "
-                "can answer 0x80b20023 and the game says its installation is broken. If so, rerun with --playgo-local"]
-    if shims.put(data, orig, elf_b, e.v2o(va), shims.PLAYGO_ALL_LOCAL.ljust(16, shims.PAD)):
-        return [f"  playgo  scePlayGoGetLocus (PLT {va:#x}) -> every chunk local"]
-    return [f"  !!      playgo: scePlayGoGetLocus PLT {va:#x} has no unique spot in the SELF, NOT patched"]
+    if va is not None:
+        if not playgo_local:
+            return [f"  ?? playgo: asks scePlayGoGetLocus (PLT {va:#x}) where its data is. Installed as a .pkg, 4.03 "
+                    "can answer 0x80b20023 and the game says its installation is broken. If so, rerun with --playgo-local"]
+        if shims.put(data, orig, elf_b, e.v2o(va), shims.PLAYGO_ALL_LOCAL.ljust(16, shims.PAD)):
+            out.append(f"  playgo  scePlayGoGetLocus (PLT {va:#x}) -> every chunk local")
+        else:
+            out.append(f"  !!      playgo: scePlayGoGetLocus PLT {va:#x} has no unique spot in the SELF, NOT patched")
+    # The newer surface (GTA VI SDK 7.00): GetLocus not imported at all; the game asks
+    # GetToDoList ("what's left?") and GetProgress ("how far?") instead.
+    va = by_nid.get(shims.PLAYGO_TODO_LIST)
+    if va is not None:
+        if not playgo_local:
+            return out + [f"  ?? playgo: asks scePlayGoGetToDoList (PLT {va:#x}) what still needs installing. "
+                          "Installed as a .pkg, 4.03 can report newer-package chunks as not installed and the game "
+                          "says its installation is broken. If so, rerun with --playgo-local"]
+        if shims.put(data, orig, elf_b, e.v2o(va), shims.PLAYGO_TODO_EMPTY.ljust(16, shims.PAD)):
+            out.append(f"  playgo  scePlayGoGetToDoList (PLT {va:#x}) -> nothing left to install")
+        else:
+            out.append(f"  !!      playgo: scePlayGoGetToDoList PLT {va:#x} has no unique spot in the SELF, NOT patched")
+    va = by_nid.get(shims.PLAYGO_PROGRESS)
+    if va is not None and playgo_local:
+        if shims.put(data, orig, elf_b, e.v2o(va), shims.PLAYGO_DONE.ljust(16, shims.PAD)):
+            out.append(f"  playgo  scePlayGoGetProgress (PLT {va:#x}) -> installation complete")
+        else:
+            out.append(f"  !!      playgo: scePlayGoGetProgress PLT {va:#x} has no unique spot in the SELF, NOT patched")
+    return out
 
 
 def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(), pm4=False, audio71=False,

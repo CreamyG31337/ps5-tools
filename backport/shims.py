@@ -38,6 +38,12 @@ RENAMES = {
     # heap. Same arguments as sceKernelMapNamedFlexibleMemory; an SDK 5 libc calls that one at the
     # same spots with flags = 0 (ARG_FIXUPS clears the newer 0x8000). `return 0` left addr NULL.
     "4h6F1LLbTiw": "mL8NDH86iQI",
+    # sceAmprAmmCommandBufferUnmapToPrt / AllocatePaForPrt (GTA VI SDK 7.00): 4.03's libSceAmpr
+    # has the older names for the same operations. A `return 0` on UnmapToPrt left the AMM
+    # command buffer mapped; the reference FW4xx backport renames both and the game runs.
+    # AllocatePaForPrt(dcb, ...) == CommandBufferMap(dcb, ...); UnmapToPrt == Unmap.
+    "3A2X6OCHtnA": "M-VFI2DJWQA",      # sceAmprAmmCommandBufferUnmapToPrt  -> ...Unmap
+    "d3lKWPM6odc": "JEVYGhDc97M",       # ...AllocatePaForPrt                -> ...Map
 }
 
 # libkernel_sync_on_address, a library FW 4.03 doesn't have (used by newer libc and Unity's
@@ -429,3 +435,17 @@ def wwise_714_sites(code):
 #   mov rdi, rcx; mov ecx, edx; mov al, 3; rep stosb; xor eax, eax; ret
 PLAYGO_GET_LOCUS = "uWIYLFkkwqk"    # scePlayGoGetLocus
 PLAYGO_ALL_LOCAL = bytes.fromhex("4889cf89d1b003f3aa31c0c3")
+
+# SDK 7+ games (GTA VI) use the newer PlayGo surface instead: scePlayGoGetToDoList(handle,
+# outEntries, outNumEntries, outSpeed) — "what still needs installing?" — and
+# scePlayGoGetProgress(handle, ScePlayGoProgress *out: {u64 totalSize, u64 processedSize}).
+# 4.03's PlayGo answers a newer package's chunks with not-local statuses, so the game concludes
+# its installation is broken and shows the same "reinstall" message. Same --playgo-local flag:
+# an empty to-do list (nothing left to install) and a complete progress (total=1, processed=1).
+# The game zeroes the progress struct with vxorps before the call (checked at all call sites),
+# so writing only the low dwords leaves the high dwords 0. GetToDoList's out slots are rdx and
+# rcx; the game bounds-checks the value it reads back, so both are zeroed.
+PLAYGO_TODO_LIST = "Nn7zKwnA5q0"    # scePlayGoGetToDoList
+PLAYGO_TODO_EMPTY = bytes.fromhex("c70200000000c70100000000" "31c0c3")  # [rdx]=0; [rcx]=0; ret 0
+PLAYGO_PROGRESS = "-RJWNMK3fC8"      # scePlayGoGetProgress
+PLAYGO_DONE = bytes.fromhex("c70601000000" "c7460801000000" "31c0c3")   # [rsi]=1; [rsi+8]=1; ret 0

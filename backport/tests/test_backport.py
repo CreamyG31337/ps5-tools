@@ -523,6 +523,54 @@ class TestPatchModule(unittest.TestCase):
         self.assertEqual(plain_out[TEXT_OFF + site:TEXT_OFF + site + 5],
                          self_flat_call(site, PLT["presets"]))
 
+    def test_playgo_local_todo_progress(self):
+        # the newer PlayGo surface (GTA VI SDK 7.00): GetToDoList -> empty list,
+        # GetProgress -> complete, each PLT stub replaced; flagged without the option
+        _, raw = build_module()
+        saved = shims.PLAYGO_TODO_LIST, shims.PLAYGO_PROGRESS
+        # the module has exactly 3 PLT slots (presets/missing/wait); borrow two for the test
+        shims.PLAYGO_TODO_LIST, shims.PLAYGO_PROGRESS = "-sD02mFDBh4", "zzzzzzzzzzz"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ex = os.path.join(tmp, "exports.tsv")
+                write_exports(ex)
+                exports = backport.load_exports(ex)
+            plain = bytearray(raw)
+            plain_log, _ = backport.patch_module(plain, exports, set(), 0x04000031, None)
+            data = bytearray(raw)
+            log, _ = backport.patch_module(data, exports, set(), 0x04000031, None, playgo_local=True)
+        finally:
+            shims.PLAYGO_TODO_LIST, shims.PLAYGO_PROGRESS = saved
+        self.assertTrue(any("?? playgo: asks scePlayGoGetToDoList" in line for line in plain_log))
+        out = bytes(selflib.rebuild_flat_elf(bytes(data)))
+        self.assertEqual(out[TEXT_OFF + PLT["presets"]:TEXT_OFF + PLT["presets"] + 16],
+                         shims.PLAYGO_TODO_EMPTY.ljust(16, shims.PAD))
+        self.assertEqual(out[TEXT_OFF + PLT["missing"]:TEXT_OFF + PLT["missing"] + 16],
+                         shims.PLAYGO_DONE.ljust(16, shims.PAD))
+        self.assertTrue(any("playgo  scePlayGoGetToDoList" in line for line in log))
+        self.assertTrue(any("playgo  scePlayGoGetProgress" in line for line in log))
+
+    def test_ampr_renames(self):
+        # GTA VI SDK 7.00 imports sceAmprAmmCommandBufferUnmapToPrt, which 4.03's libSceAmpr
+        # does not export, but it does export the older ...Unmap (reference FW4xx backport)
+        _, raw = build_module()
+        saved = shims.RENAMES
+        shims.RENAMES = {**saved, "zzzzzzzzzzz": "M-VFI2DJWQA"}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ex = os.path.join(tmp, "exports.tsv")
+                write_exports(ex)
+                exports = backport.load_exports(ex)
+            data = bytearray(raw)
+            log, _ = backport.patch_module(data, exports, set(), 0x04000031, None)
+        finally:
+            shims.RENAMES = saved
+        out = bytes(selflib.rebuild_flat_elf(bytes(data)))
+        e = Elf(out)
+        self.assertIn(("M-VFI2DJWQA", "libFoo"), e.imports())
+        self.assertTrue(any(line.lstrip().startswith("renamed zzzzzzzzzzz") and
+                            line.rstrip().endswith("M-VFI2DJWQA") for line in log))
+
     def test_playgo_local(self):
         # pretend the exported presets import is scePlayGoGetLocus: flagged without the option,
         # its PLT stub replaced with it
