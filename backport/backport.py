@@ -101,21 +101,59 @@ def parse_absent(specs):
     return out
 
 
+TOKEN = re.compile(r"<([^<>\s]+)>")
+
+
+def template_len(t):
+    """Byte length of a hex template: hex pairs, plus 4 for each <TARGET> rel32 token."""
+    n = len(TOKEN.findall(t))
+    h = TOKEN.sub("", t)
+    bytes.fromhex(h)  # validates the hex outside the tokens
+    return len(h.replace(" ", "")) // 2 + 4 * n
+
+
+def resolve_template(t, va, labels):
+    """Hex template -> bytes placed at `va`. Each <TARGET> (a cave NAME or a hex vaddr) becomes
+    the rel32 from the end of its own 4 bytes to TARGET, the operand of `call`/`jmp` rel32."""
+    out = bytearray()
+    for i, part in enumerate(TOKEN.split(t)):
+        if i % 2 == 0:
+            out += bytes.fromhex(part)
+            continue
+        if part in labels:
+            tgt = labels[part]
+        else:
+            try:
+                tgt = int(part, 16)
+            except ValueError:
+                raise PatchError(f"unknown patch target <{part}>") from None
+        out += struct.pack("<i", tgt - (va + len(out) + 4))
+    return bytes(out)
+
+
 def parse_patch_spec(spec):
-    """Parse 'INNER:VADDR:OLDHEX:NEWHEX' -> (inner, vaddr, old_bytes, new_bytes)."""
+    """Parse 'INNER:VADDR:OLDHEX:NEWHEX' -> (inner, vaddr, old_bytes, new), or
+    'INNER:cave:NAME:HEX' -> (inner, "cave", name, hex template). NEWHEX may hold <TARGET>
+    rel32 tokens; it stays a template string then, and becomes bytes once caves are placed."""
     parts = spec.strip().rsplit(":", 3)
     if len(parts) != 4 or not parts[0]:
         raise PatchError(f"invalid patch spec {spec!r}: expected INNER:VADDR:OLDHEX:NEWHEX")
     inner, va_s, old_s, new_s = parts
+    inner = inner.replace("\\", "/")
     try:
+        if va_s == "cave":
+            if not re.fullmatch(r"[A-Za-z_]\w*", old_s) or not template_len(new_s):
+                raise ValueError("expected INNER:cave:NAME:HEX")
+            return inner, "cave", old_s, new_s
         va = int(va_s, 16)
         old = bytes.fromhex(old_s)
-        new = bytes.fromhex(new_s)
+        new = new_s if TOKEN.search(new_s) else bytes.fromhex(new_s)
+        n = template_len(new) if isinstance(new, str) else len(new)
     except ValueError as ex:
         raise PatchError(f"invalid patch spec {spec!r}: {ex}") from ex
-    if not old or len(old) != len(new):
+    if not old or len(old) != n:
         raise PatchError(f"invalid patch spec {spec!r}: old and new hex must have equal non-zero length")
-    return inner.replace("\\", "/"), va, old, new
+    return inner, va, old, new
 
 
 def load_patches(specs=(), files=()):
@@ -129,8 +167,8 @@ def load_patches(specs=(), files=()):
                 if s:
                     all_specs.append(s)
     for s in all_specs:
-        inner, va, old, new = parse_patch_spec(s)
-        out.setdefault(inner, []).append((va, old, new))
+        inner, *item = parse_patch_spec(s)
+        out.setdefault(inner, []).append(tuple(item))
     return out
 
 
@@ -512,14 +550,36 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
     log += ampr_notes(imps, shipped)
     log += audio_notes(data, orig, elf_b, e, by_nid, audio71)
     log += playgo_notes(data, orig, elf_b, e, by_nid, playgo_local)
+    items = []
     for item in patches or ():
         if isinstance(item, str):
-            _, va, old, new = parse_patch_spec(item if item.count(":") >= 3 else f"_:{item}")
-        else:
-            va, old, new = item[-3:]
-            va = int(va, 16) if isinstance(va, str) else int(va)
-            old = bytes.fromhex(old) if isinstance(old, str) else bytes(old)
-            new = bytes.fromhex(new) if isinstance(new, str) else bytes(new)
+            _, *item = parse_patch_spec(item if item.count(":") >= 3 else f"_:{item}")
+        items.append(tuple(item[-3:]))
+    # caves (patch-file `INNER:cave:NAME:HEX`): code appended to the exec segment after the
+    # trampoline / sanitizer, 16-aligned, so byte patches can call into it with <NAME>
+    labels, caves = {}, []
+    if any(it[0] == "cave" for it in items):
+        seg_end = exec_cave_va(data, e, 0)
+        if seg_end is None:
+            raise PatchError("cave patches: the exec segment layout can't grow")
+        at = seg_end + len(tail)
+        for _, name, t in (it for it in items if it[0] == "cave"):
+            at = (at + 0xF) & ~0xF
+            labels[name] = at
+            caves.append((name, at, t))
+            at += template_len(t)
+        if exec_cave_va(data, e, at - seg_end) is None:
+            raise PatchError(f"cave patches: {at - seg_end} bytes don't fit in the exec segment's last page")
+        for name, va, t in caves:
+            tail = tail.ljust(va - seg_end, shims.PAD) + resolve_template(t, va, labels)
+    for va, old, new in items:
+        if va == "cave":
+            continue
+        va = int(va, 16) if isinstance(va, str) else int(va)
+        old = bytes.fromhex(old) if isinstance(old, str) else bytes(old)
+        if isinstance(new, str):
+            new = resolve_template(new, va, labels) if TOKEN.search(new) else bytes.fromhex(new)
+        new = bytes(new)
         if not old or len(old) != len(new):
             raise PatchError(f"patch at {va:#x}: old and new hex must have equal non-zero length")
         off = e.v2o(va)
@@ -544,6 +604,8 @@ def patch_module(data, exports, shipped, sdk, names_db, absent=None, patches=(),
         if pm4_sites:
             log.append(f"  pm4 sanitizer at {pm4_va:#x} ({len(pm4_code)} bytes, exec segment grown): "
                        "drops {-1,-1} register-table placeholders before each submit")
+        for name, va, t in caves:
+            log.append(f"  cave    {name} at {va:#x} ({template_len(t)} bytes, exec segment grown)")
     return log, missing
 
 
@@ -565,7 +627,8 @@ def main():
     ap.add_argument("--patch", action="append", default=[], metavar="INNER:VADDR:OLDHEX:NEWHEX",
                     help="patch bytes at flat-ELF hex VADDR in module INNER")
     ap.add_argument("--patch-file", action="append", default=[], metavar="FILE",
-                    help="file of INNER:VADDR:OLDHEX:NEWHEX patch specs (# comments allowed)")
+                    help="file of INNER:VADDR:OLDHEX:NEWHEX patch specs (# comments allowed); also "
+                         "INNER:cave:NAME:HEX code caves, and <NAME>/<VADDR> rel32 tokens in the hex")
     ap.add_argument("--pm4-sanitize", action="store_true",
                     help="route command-buffer submits through code that drops the {-1,-1} register-table "
                          "placeholders older GPU firmware writes to register 0x2bff (see shims.PM4_SUBMITS)")

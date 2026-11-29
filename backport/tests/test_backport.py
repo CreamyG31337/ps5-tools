@@ -686,6 +686,42 @@ class TestPatchModule(unittest.TestCase):
             backport.patch_module(bytearray(raw), exports, set(), 0x04000031, None,
                                   patches=[(0x10, "dead", "6690")])
 
+    def test_cave_patch_and_rel32_tokens(self):
+        _, raw = build_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = os.path.join(tmp, "exports.tsv")
+            write_exports(ex)
+            exports = backport.load_exports(ex)
+        data = bytearray(raw)
+        # a cave that calls back to vaddr 0x10, and a site that calls the cave
+        log, _ = backport.patch_module(data, exports, set(), 0x04000031, None, patches=[
+            ("cave", "fix", "e8<0x10>c3"), (0x10, "c744240830", "e8<fix>")])
+        # it goes after the umtx trampoline this module already gets, 16-aligned
+        line = [x for x in log if x.startswith("  cave    fix at ")]
+        self.assertEqual(len(line), 1, log)
+        cave = int(line[0].split()[3], 16)
+        self.assertEqual(cave % 16, 0)
+        self.assertTrue(line[0].endswith("(6 bytes, exec segment grown)"))
+        out = bytes(selflib.rebuild_flat_elf(bytes(data)))
+        site = out[TEXT_OFF + 0x10:TEXT_OFF + 0x15]
+        self.assertEqual(site[0], 0xE8)
+        self.assertEqual(0x15 + struct.unpack("<i", site[1:])[0], cave)
+        body = out[TEXT_OFF + cave:TEXT_OFF + cave + 6]
+        self.assertEqual(body[0], 0xE8)
+        self.assertEqual(cave + 5 + struct.unpack("<i", body[1:5])[0], 0x10)
+        self.assertEqual(body[5], 0xC3)
+        with self.assertRaises(ValueError):
+            backport.patch_module(bytearray(raw), exports, set(), 0x04000031, None,
+                                  patches=[(0x10, "c744240830", "e8<nowhere>")])
+
+    def test_cave_spec_parsing(self):
+        self.assertEqual(backport.parse_patch_spec("eboot.bin:cave:fix:4883ec38<0x1230>c3"),
+                         ("eboot.bin", "cave", "fix", "4883ec38<0x1230>c3"))
+        self.assertEqual(backport.parse_patch_spec("eboot.bin:4560:bf02000000:e8<fix>"),
+                         ("eboot.bin", 0x4560, bytes.fromhex("bf02000000"), "e8<fix>"))
+        with self.assertRaises(ValueError):
+            backport.parse_patch_spec("eboot.bin:10:bf0200:e8<fix>")  # 3 old bytes, 5 new
+
     def test_patch_file_parsing(self):
         with tempfile.TemporaryDirectory() as tmp:
             pf = os.path.join(tmp, "patches.txt")
