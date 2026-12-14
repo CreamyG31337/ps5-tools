@@ -346,6 +346,20 @@ class TestShims(unittest.TestCase):
         self.assertEqual(shims.wwise_714_sites(sink.replace(b"\x0f\x45\xc2", b"\x0f\x44\xc2")), [])  # cmove: not it
         self.assertEqual(shims.wwise_714_sites(b"\xb8" + struct.pack("<I", shims.AK_714)), [])
 
+    def test_cri_714_sites(self):
+        # mov [rbp-0x6c],0x800; mov [rbx],8; jmp +0xd; mov [rbp-0x6c],0xc00; mov [rbx],0xc
+        b71 = bytes.fromhex("c7459400080000 c70308000000 eb0d")
+        b714 = bytes.fromhex("c74594000c0000 c7030c000000")
+        code = b"\x90" * 5 + b71 + b714 + b"\x90"
+        self.assertEqual(shims.cri_714_sites(code), [(5 + len(b71), bytes.fromhex("c7459400080000c70308000000"))])
+        # another frame offset and register ([rsi]) still match, and get their own bytes back
+        other = bytes.fromhex("c745a000080000 c70608000000 eb0d c745a0000c0000 c7060c000000")
+        self.assertEqual(shims.cri_714_sites(other), [(15, bytes.fromhex("c745a000080000c70608000000"))])
+        # the two branches must agree on the slot and the register
+        self.assertEqual(shims.cri_714_sites(b71 + bytes.fromhex("c74598000c0000 c7030c000000")), [])
+        self.assertEqual(shims.cri_714_sites(b71 + bytes.fromhex("c74594000c0000 c7060c000000")), [])
+        self.assertEqual(shims.cri_714_sites(b714), [])  # 7.1.4 alone: no 7.1 branch to copy
+
     def test_playgo_all_local_runs(self):
         from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
         from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RSP

@@ -427,6 +427,29 @@ def wwise_714_sites(code):
     return [m.start(1) for m in WWISE_714.finditer(code)]
 
 
+# CRIWARE (CRI ADX/Atom) has the same 7.1.4 problem in its PS5 sound renderer, found on an SDK 17
+# UE5 game that plays all its audio through CRI. Its main-port opener picks the layout from the
+# requested mode: 1 mono, 2 stereo, then either 7.1 or 7.1.4:
+#     mov dword [rbp+d8], 0x800 ; mov dword [reg], 8   ; jmp short ...   (7.1)
+#     mov dword [rbp+d8], 0xc00 ; mov dword [reg], 0xc                   (7.1.4)
+# [rbp+d8] is the port's data_format, and [reg] is the channel count the renderer then mixes with.
+# The 7.1.4 port fails with 0x8026800e, CRI is left with no output voice and the game is silent,
+# while every per-frame audio call still returns 0. --audio-71 writes the 7.1 values into the
+# 7.1.4 branch, so CRI opens and mixes 8 channels (patching the format alone would crackle).
+CRI_714 = re.compile(rb"\xc7\x45(.)\x00\x08\x00\x00\xc7([\x00-\x03\x06\x07])\x08\x00\x00\x00\xeb."
+                     rb"(\xc7\x45\1\x00\x0c\x00\x00\xc7\2\x0c\x00\x00\x00)", re.S)
+
+
+def cri_714_sites(code):
+    """[(offset, 7.1 bytes)] for each CRI 7.1.4 branch in `code`: the offset of its 13 bytes and
+    what to write there to make it the 7.1 branch."""
+    out = []
+    for m in CRI_714.finditer(code):
+        disp, modrm = m.group(1), m.group(2)
+        out.append((m.start(3), b"\xc7\x45" + disp + b"\x00\x08\x00\x00\xc7" + modrm + b"\x08\x00\x00\x00"))
+    return out
+
+
 # PlayGo: a game installed as a .pkg asks scePlayGoGetLocus(handle, chunkIds, count, outLoci) where
 # each chunk of its data lives, and only trusts chunks reported as local (3). For a newer game's
 # package the 4.03 PlayGo answers some chunks with 0x80b20023 instead; Crimson Desert then shows its

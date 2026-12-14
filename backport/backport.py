@@ -31,7 +31,7 @@ into the game's fakelib/ (e.g. libSceAgc), so its imports get no stand-ins. --pa
 INNER=LOCAL copies a hand-made file into the overlay instead. --pm4-sanitize is for games
 whose GPU commands use the "no register" placeholder older firmware rejects ("GPU Bad packet
 error:Privilege reg ... 0x2bff"): see shims.PM4_SUBMITS. The report also flags audio the target
-can't play (`?? audio:` lines); --audio-71 fixes the Wwise 7.1.4 case. A `?? playgo:` line means
+can't play (`?? audio:` lines); --audio-71 fixes the Wwise and CRI 7.1.4 cases. A `?? playgo:` line means
 the game checks where PlayGo says its data is; if the installed .pkg then reports itself broken,
 --playgo-local makes every chunk count as installed.
 A `?? ampr:` line means the game reads through APR, which fails on stock 4.03 libSceAmpr
@@ -290,7 +290,7 @@ def grow_exec_segment(data, extra):
 
 def audio_notes(data, orig, elf_b, e, by_nid, audio71=False):
     """Report lines for audio the target firmware can't play (see shims.AUDIO_PORT_CREATE), and
-    with `audio71` the Wwise 7.1.4 -> 7.1 fix."""
+    with `audio71` the Wwise and CRI 7.1.4 -> 7.1 fixes."""
     log = []
     t0, tva, tsz = e.text()
     code = elf_b[t0:t0 + tsz]
@@ -304,9 +304,18 @@ def audio_notes(data, orig, elf_b, e, by_nid, audio71=False):
                 log.append(f"  audio   Wwise 7.1.4 -> 7.1 at {tva + o:#x} (cmovne -> nop)")
             else:
                 log.append(f"  !!      audio: Wwise cmov at {tva + o:#x} has no unique spot in the SELF, NOT patched")
-        if not sites and struct.pack("<I", shims.AK_714) in code:
+        cri = shims.cri_714_sites(code)
+        for o, new in cri:
+            if not audio71:
+                log.append(f"  ?? audio: CRI's sound renderer opens a 7.1.4 main port at {tva + o:#x}; 4.03 opens "
+                           "only 1/2/8 channels (sceAudioOut2PortCreate 0x8026800e, no sound). Rerun with --audio-71")
+            elif shims.put(data, orig, elf_b, t0 + o, new):
+                log.append(f"  audio   CRI 7.1.4 -> 7.1 at {tva + o:#x}")
+            else:
+                log.append(f"  !!      audio: CRI 7.1.4 branch at {tva + o:#x} has no unique spot in the SELF, NOT patched")
+        if not sites and not cri and struct.pack("<I", shims.AK_714) in code:
             log.append("  ?? audio: a 7.1.4 channel config (0x2d63f10c) is in the code, but not in the known "
-                       "Wwise pattern. If the game is silent, check what sceAudioOut2PortCreate returns")
+                       "Wwise or CRI pattern. If the game is silent, check what sceAudioOut2PortCreate returns")
     if shims.ACM_PANNER in by_nid:
         log.append("  ?? audio: uses sceAcm_Panner (object/3D audio). 4.03's kernel rejects its batches, so "
                    "with headphones positional sounds may drop out (see RECIPE.md)")
@@ -633,7 +642,8 @@ def main():
                     help="route command-buffer submits through code that drops the {-1,-1} register-table "
                          "placeholders older GPU firmware writes to register 0x2bff (see shims.PM4_SUBMITS)")
     ap.add_argument("--audio-71", action="store_true",
-                    help="make Wwise's PS5 sink mix 7.1 instead of 7.1.4, which 4.03 can't open (see shims.WWISE_714)")
+                    help="make Wwise's PS5 sink or CRI's sound renderer mix 7.1 instead of 7.1.4, which 4.03 can't open "
+                         "(see shims.WWISE_714, shims.CRI_714)")
     ap.add_argument("--ps4-sdk", type=lambda s: int(s, 0), default=PS4_SDK_FOR_400,
                     help="PS4 SDK version to set beside --sdk (default 0x09040001; 0 leaves it)")
     ap.add_argument("--playgo-local", action="store_true",
